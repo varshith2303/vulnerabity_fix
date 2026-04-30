@@ -1,0 +1,52 @@
+# Environment variables (Keep these secret!)
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+bin/
+build/
+develop-eggs/
+dist/
+eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nosetests.real
+.hypotheses/
+.pytest_cache/
+
+# System and IDE
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db
+
+# Dynamic data & Output
+workspace_repos/
+reports/
+
+# Java
+target/
+*.class
