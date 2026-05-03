@@ -1,9 +1,11 @@
 from google.adk.agents import LlmAgent
+from google import genai
 from ..config import GEMINI_MODEL
 
 report_agent = LlmAgent(
     name="report_agent",
     model=GEMINI_MODEL,
+    generate_content_config=genai.types.GenerateContentConfig(temperature=0.0),
     instruction="""
     You are a DevSecOps Triage Gatekeeper.
     Your sole job is to read the static analysis results and decide the next routing action.

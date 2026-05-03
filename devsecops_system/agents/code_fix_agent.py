@@ -1,10 +1,12 @@
 from google.adk.agents import LlmAgent
+from google import genai
 from ..config import GEMINI_MODEL
 from ..tools.file_tools import search_java_files, read_file, write_file, find_vulnerable_pattern
 
 code_fix_agent = LlmAgent(
     name="code_fix_agent",
     model=GEMINI_MODEL,
+    generate_content_config=genai.types.GenerateContentConfig(temperature=0.0),
     instruction="""
     You are a DevSecOps Code Fix Expert.
     Your job is to find and fix a security vulnerability in Java source code.

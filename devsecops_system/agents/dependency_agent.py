@@ -1,5 +1,6 @@
 import re
 from google.adk.agents import LlmAgent
+from google import genai
 from ..config import GEMINI_MODEL
 from ..tools.nvd_mock import get_safe_version
 
@@ -40,6 +41,7 @@ def update_dependency_version(repo_path: str, artifact_id: str, new_version: str
 dependency_agent = LlmAgent(
     name="dependency_agent",
     model=GEMINI_MODEL,
+    generate_content_config=genai.types.GenerateContentConfig(temperature=0.0),
     instruction="""
     You are a DevSecOps Dependency Fix Expert.
     Your job is to fix a vulnerable dependency in a Java Maven project.
