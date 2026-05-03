@@ -77,10 +77,38 @@ def _llm_call(system_instruction: str, user_message: str, max_attempts: int = 4)
             else:
                 raise
 
+import re as _re
+
 def _parse_json(text: str) -> dict:
-    """Strip markdown code fences and parse JSON."""
+    """Robustly extract and parse the first JSON object/array from *text*.
+
+    Strategy (in order):
+    1. Strip markdown code fences and try json.loads directly.
+    2. If that fails, use a regex to pull the outermost { ... } or [ ... ]
+       block — handles cases where the LLM wraps JSON in conversational text.
+    3. If both fail, re-raise the original error with the raw text for debugging.
+    """
+    # Step 1 — strip fences and try direct parse
     cleaned = text.replace("```json", "").replace("```", "").strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as original_err:
+        pass
+
+    # Step 2 — regex extraction of outermost JSON object or array
+    match = _re.search(r'(\{.*\}|\[.*\])', cleaned, _re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    # Step 3 — give up; surface the original text for debugging
+    raise ValueError(
+        f"Could not parse JSON from LLM response.\n"
+        f"Raw text (first 500 chars): {text[:500]!r}"
+    )
+
 
 # ── Planner system prompt ──────────────────────────────────────────────────────
 PLANNER_PROMPT = """
@@ -224,7 +252,20 @@ class OrchestratorAgent(BaseAgent):
 
         log.info(f"Execution plan:\n{json.dumps(plan, indent=2)}")
 
-        # ── Step 2: Process each issue in priority order ──────────────────────
+        import asyncio
+        import re as _re2
+
+        # ── Step 2: Process in EXACT planner order ────────────────────────────
+        # Each repo is cloned once and reused (get_or_clone_repo).
+        # Each issue gets its own branch that inherits all prior commits for that
+        # repo — so fixes stack naturally without grouping.
+        # If a prior issue for the same repo was UNRESOLVED, we hard-reset the
+        # working directory before branching to discard its bad/partial changes.
+
+        repo_last_status: dict[str, str] = {}   # repo_key → "resolved"|"unresolved"
+        repo_latest_branch: dict[str, str] = {} # repo_key → last branch created
+        repo_path_map: dict[str, str] = {}      # repo_key → local clone path
+
         for item in plan.get("execution_plan", []):
             issue_id    = item["issue_id"]
             issue_type  = item["issue_type"]
@@ -237,27 +278,64 @@ class OrchestratorAgent(BaseAgent):
                 f"Severity: {item['severity']}"
             )
 
-            # Clone repo and create a dedicated fix branch
+            # Stable, filesystem-safe repo key derived from the URL
+            repo_key = _re2.sub(
+                r"[^\w\-]", "-",
+                repo_url.rstrip("/").split("/")[-1].replace(".git", "")
+            )[:40]
+
+            # ── Clone once per unique repo; reuse the same path afterwards ─────
             try:
-                repo_path = self.workspace.clone_repo(repo_url, issue_id)
-                branch    = self.workspace.create_branch(repo_path, issue_id)
+                repo_path = self.workspace.get_or_clone_repo(repo_url, repo_key)
+                repo_path_map[repo_key] = repo_path
             except Exception as e:
-                log.error(f"Workspace setup failed for {issue_id}: {e}")
+                log.error(f"[{issue_id}] Workspace clone failed for '{repo_key}': {e}")
+                self.store.init_issue(issue_id)
+                self.store.set(issue_id, "final_status", "unresolved")
+                repo_last_status[repo_key] = "unresolved"
+                summary = self.store.get_session_summary(issue_id)
+                self.notifier.execute(summary)
                 continue
 
-            self.store.init_issue(issue_id)
-            self.store.set(issue_id, "repo_path",       repo_path)
-            self.store.set(issue_id, "current_branch",  branch)
+            # ── Guard: if previous issue in THIS repo was unresolved, ──────────
+            # wipe its dirty uncommitted changes so they don't leak into this fix.
+            if repo_last_status.get(repo_key) == "unresolved":
+                log.warning(
+                    f"[{issue_id}] Previous issue in '{repo_key}' was unresolved. "
+                    "Hard-resetting workspace to last clean commit..."
+                )
+                try:
+                    self.workspace.reset_hard(repo_path)
+                except Exception as e:
+                    log.error(f"[{issue_id}] Hard reset failed: {e}")
 
-            # ── Seed shared context into session state for sub-agents ─────────
-            # Each sub-agent's instruction uses {repo_path} / {description} /
-            # {nvd_data} template variables that ADK fills from session.state.
+            # ── Per-issue branch (branches from current HEAD = last committed fix)
+            try:
+                branch = self.workspace.create_branch(repo_path, issue_id)
+                repo_latest_branch[repo_key] = branch
+            except Exception as e:
+                log.warning(
+                    f"[{issue_id}] Branch creation failed: {e}. "
+                    "Continuing on current branch."
+                )
+                import subprocess
+                r = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=repo_path, capture_output=True, text=True,
+                )
+                branch = r.stdout.strip() or f"fix/varshith/{issue_id}"
+                repo_latest_branch[repo_key] = branch
+
+            self.store.init_issue(issue_id)
+            self.store.set(issue_id, "repo_path",      repo_path)
+            self.store.set(issue_id, "current_branch", branch)
+
             ctx.session.state["repo_path"]   = repo_path
             ctx.session.state["description"] = description
 
             analysis_retry = 0
 
-            # ── Outer loop: analysis → fix retries ────────────────────────────
+            # ── Outer loop: analysis → fix retries ───────────────────────────
             while analysis_retry < MAX_ANALYSIS_RETRIES:
                 log.info(
                     f"[{issue_id}] Analysis cycle "
@@ -266,23 +344,20 @@ class OrchestratorAgent(BaseAgent):
 
                 routing = self.store.get(issue_id, "report_routing") or issue_type
 
-                import asyncio
-
-                # ── Initial fix ───────────────────────────────────────────────
                 if routing in ("nexus", "dependency"):
-                    await asyncio.sleep(15)  # Pace to avoid 429 RESOURCE_EXHAUSTED
+                    await asyncio.sleep(15)
                     async for event in self._run_dependency_agent(
                         ctx, repo_path, description, issue_id
                     ):
                         yield event
                 else:
-                    await asyncio.sleep(15)  # Pace to avoid 429 RESOURCE_EXHAUSTED
+                    await asyncio.sleep(15)
                     async for event in self._run_code_fix_agent(
                         ctx, repo_path, description, issue_id, build_error=None
                     ):
                         yield event
 
-                # ── Inner loop: build retries ─────────────────────────────────
+                # ── Inner loop: build retries ──────────────────────────────
                 build_retry   = 0
                 build_success = False
 
@@ -302,7 +377,10 @@ class OrchestratorAgent(BaseAgent):
                         log.info(f"[{issue_id}] Build SUCCESS ✅")
                         break
 
-                    full_output = f"{build_result.get('stdout', '')}\n{build_result.get('stderr', '')}"
+                    full_output = (
+                        f"{build_result.get('stdout', '')}\n"
+                        f"{build_result.get('stderr', '')}"
+                    )
                     error_type  = classify_build_error(full_output)
                     build_retry += 1
                     self.store.set(issue_id, "build_retry_count", build_retry)
@@ -315,46 +393,48 @@ class OrchestratorAgent(BaseAgent):
                         f"[{issue_id}] Build FAILED (type: {error_type}). "
                         "Routing to fix agent..."
                     )
-                    
-                    # Truncate full output to prevent overwhelming the LLM
+
                     output_lines = full_output.splitlines()
                     if len(output_lines) > 100:
-                        truncated_output = "\n".join(output_lines[-100:])
-                        truncated_output = f"...[truncated output]...\n{truncated_output}"
+                        truncated_output = (
+                            "...[truncated output]...\n"
+                            + "\n".join(output_lines[-100:])
+                        )
                     else:
                         truncated_output = full_output
-                        
+
                     if error_type == "dependency":
-                        await asyncio.sleep(15)  # Pace to avoid 429
+                        await asyncio.sleep(15)
                         async for event in self._run_dependency_agent(
                             ctx, repo_path, description, issue_id
                         ):
                             yield event
                     else:
-                        await asyncio.sleep(15)  # Pace to avoid 429
+                        await asyncio.sleep(15)
                         async for event in self._run_code_fix_agent(
                             ctx, repo_path, description, issue_id,
                             build_error=truncated_output
                         ):
                             yield event
 
-                # Build exhausted → mark unresolved and skip analysis
+                # Build exhausted → mark unresolved, move to next issue
                 if not build_success:
                     self.store.set(issue_id, "final_status", "unresolved")
+                    repo_last_status[repo_key] = "unresolved"
                     break
 
-                # ── Analysis Agent (Checkmarx sim) ────────────────────────────
+                # ── Analysis Agent ─────────────────────────────────────────
                 log.info(f"[{issue_id}] Running Analysis Agent...")
-                await asyncio.sleep(15)  # Pace to avoid 429
+                await asyncio.sleep(15)
                 async for event in self._run_analysis_agent(ctx, repo_path, issue_id):
                     yield event
 
-                # ── Report Agent (triage / routing) ───────────────────────────
+                # ── Report Agent ───────────────────────────────────────────
                 log.info(f"[{issue_id}] Running Report Agent...")
                 analysis_res = self.store.get(issue_id, "analysis_results") or {
                     "clean": False, "vulnerabilities": []
                 }
-                await asyncio.sleep(15)  # Pace to avoid 429
+                await asyncio.sleep(15)
                 async for event in self._run_report_agent(ctx, analysis_res, issue_id):
                     yield event
 
@@ -369,32 +449,19 @@ class OrchestratorAgent(BaseAgent):
                     except Exception as e:
                         log.warning(f"[{issue_id}] Git commit failed (non-fatal): {e}")
 
-                    # Push the fix branch to GitHub so it can be reviewed / PR'd
-                    branch = self.store.get(issue_id, "current_branch") or f"fix/{issue_id}"
-                    try:
-                        self.workspace.git_push(repo_path, branch)
-                        log.info(
-                            f"[{issue_id}] Pushed branch '{branch}' to origin ✅ "
-                            f"— open a PR at your repository's GitHub page."
-                        )
-                        self.store.set(issue_id, "pushed_branch", branch)
-                    except Exception as e:
-                        log.warning(
-                            f"[{issue_id}] Git push failed (non-fatal): {e}\n"
-                            "Tip: ensure your repo_url uses a PAT token or SSH key "
-                            "and the remote is reachable."
-                        )
-
+                    self.store.set(issue_id, "pushed_branch", branch)
                     self.store.set(issue_id, "final_status", "resolved")
+                    repo_last_status[repo_key] = "resolved"
                     break
 
-                # Still dirty → increment analysis retry counter and loop
+                # Still dirty → loop
                 analysis_retry += 1
                 self.store.set(issue_id, "analysis_retry_count", analysis_retry)
 
                 if analysis_retry >= MAX_ANALYSIS_RETRIES:
                     log.warning(f"[{issue_id}] Analysis retries exhausted ❌")
                     self.store.set(issue_id, "final_status", "unresolved")
+                    repo_last_status[repo_key] = "unresolved"
                     break
 
                 log.info(
@@ -402,14 +469,30 @@ class OrchestratorAgent(BaseAgent):
                     f"'{routing_decision}' for next cycle..."
                 )
 
-            # ── Notification (always fires, once per issue) ───────────────────
+            # ── Notification per issue ────────────────────────────────────────
             summary = self.store.get_session_summary(issue_id)
             self.notifier.execute(summary)
 
+        # ── Push once per repo after ALL issues are processed ─────────────────
+        for repo_key, repo_path in repo_path_map.items():
+            branch = repo_latest_branch.get(repo_key)
+            if not branch:
+                continue
+            log.info(f"[{repo_key}] Pushing branch '{branch}' to origin...")
+            try:
+                self.workspace.git_push(repo_path, branch)
+                log.info(
+                    f"[{repo_key}] Branch '{branch}' pushed ✅ "
+                    f"— open a PR at your repository's GitHub page."
+                )
+            except Exception as e:
+                log.warning(
+                    f"[{repo_key}] Git push failed (non-fatal): {e}\n"
+                    "Tip: ensure your repo_url uses a PAT token or SSH key."
+                )
+
         log.info("Orchestrator: All issues processed.")
         yield Event(author=self.name, content=None)
-
-    # ── Sub-agent delegation wrappers ─────────────────────────────────────────
 
     async def _run_dependency_agent(
         self,
@@ -494,12 +577,12 @@ class OrchestratorAgent(BaseAgent):
             log.warning(f"[{issue_id}] No Java files found in {repo_path}")
             return
 
-        # Snapshot before-state for diff tracking
-        before_map = {
-            f: read_file(repo_path, f)
-            for f in java_files
-            if not read_file(repo_path, f).startswith("Error:")
-        }
+        # Snapshot before-state — read each file once and filter errors in one pass
+        before_map: dict[str, str] = {}
+        for f in java_files:
+            content = read_file(repo_path, f)
+            if not content.startswith("Error:"):
+                before_map[f] = content
 
         previous_changes_context = self._build_previous_changes_context(issue_id)
 
@@ -513,21 +596,37 @@ class OrchestratorAgent(BaseAgent):
         async for event in code_fix_agent.run_async(ctx):
             yield event
 
-        # After delegation: snapshot after-state for diff/audit tracking
+        # After delegation: snapshot after-state — read each file once, compare to before
         try:
-            after_map = {
-                f: read_file(repo_path, f)
-                for f in java_files
-                if not read_file(repo_path, f).startswith("Error:")
-            }
-            self.store.set(issue_id, "before_code", before_map)
-            self.store.set(issue_id, "after_code",  after_map)
+            after_map: dict[str, str] = {}
+            for f in java_files:
+                content = read_file(repo_path, f)
+                if not content.startswith("Error:"):
+                    after_map[f] = content
+
+            # Only store files that were actually changed by the agent.
+            # This keeps the previous_changes_context lean on retries and prevents
+            # the LLM from being overwhelmed with unchanged file content.
+            changed_before: dict[str, str] = {}
+            changed_after:  dict[str, str] = {}
+            for f, after_content in after_map.items():
+                before_content = before_map.get(f, "")
+                if before_content != after_content:
+                    changed_before[f] = before_content
+                    changed_after[f]  = after_content
+
+            self.store.set(issue_id, "before_code", changed_before)
+            self.store.set(issue_id, "after_code",  changed_after)
             self.store.append_history(
-                issue_id, {"event": "code_fix", "files": list(java_files)}
+                issue_id, {
+                    "event": "code_fix",
+                    "files_scanned": len(java_files),
+                    "files_changed": list(changed_after.keys()),
+                }
             )
             log.info(
                 f"[{issue_id}] code_fix_agent: "
-                f"{len(java_files)} Java file(s) processed ✅"
+                f"{len(changed_after)}/{len(java_files)} Java file(s) changed ✅"
             )
         except Exception as e:
             log.error(f"[{issue_id}] code_fix_agent post-processing error: {e}")

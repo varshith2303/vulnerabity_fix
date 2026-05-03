@@ -59,13 +59,64 @@ class WorkspaceManager:
             
         return str(dest_path)
 
+    def get_or_clone_repo(self, repo_url: str, workspace_key: str) -> str:
+        """Return the local path for *repo_url*, cloning only if not yet present.
+
+        All issues that share the same *workspace_key* (derived from the repo URL)
+        reuse the same local clone so that fixes stack on top of each other.
+        A fresh clone is performed only on the very first call for a given key.
+        """
+        dest_path = WORKSPACE_REPOS_DIR / workspace_key
+        if dest_path.exists():
+            log.info(
+                "  [ws] Reusing existing workspace for '%s' at %s",
+                workspace_key, dest_path,
+            )
+            return str(dest_path)
+
+        # First time — delegate to the normal clone logic (repo_url → dest_path)
+        return self.clone_repo(repo_url, workspace_key)
+
+
     def create_branch(self, repo_path: str, issue_id: str) -> str:
         """
         Creates and checks out a new branch for the fix.
+        If the branch already exists, it checks it out.
         """
         branch_name = f"fix/varshith/{issue_id}"
-        subprocess.run(["git", "checkout", "-b", branch_name], cwd=repo_path, check=True, capture_output=True)
+        # Check if branch exists
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", branch_name],
+            cwd=repo_path, capture_output=True
+        )
+        
+        if result.returncode == 0:
+            log.info(f"  [git] Branch '{branch_name}' already exists. Checking it out...")
+            subprocess.run(["git", "checkout", branch_name], cwd=repo_path, check=True, capture_output=True)
+        else:
+            log.info(f"  [git] Creating new branch '{branch_name}'...")
+            subprocess.run(["git", "checkout", "-b", branch_name], cwd=repo_path, check=True, capture_output=True)
+            
         return branch_name
+
+    def reset_hard(self, repo_path: str) -> None:
+        """Wipe any uncommitted changes back to the last clean commit.
+
+        Called before starting a new issue in a shared repo workspace when the
+        previous issue for that repo was UNRESOLVED — preventing bad/partial code
+        left by a failed fix agent from polluting the next issue's starting state.
+        """
+        subprocess.run(
+            ["git", "reset", "--hard", "HEAD"],
+            cwd=repo_path, check=True, capture_output=True,
+        )
+        # Also remove any untracked files the agent may have created
+        subprocess.run(
+            ["git", "clean", "-fd"],
+            cwd=repo_path, check=True, capture_output=True,
+        )
+        log.info("  [ws] Hard reset to HEAD — dirty changes discarded ✅")
+
 
     def _patch_pom_for_java21_compat(self, repo_path: str) -> None:
         """

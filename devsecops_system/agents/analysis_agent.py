@@ -1,4 +1,5 @@
 from google.adk.agents import LlmAgent
+from google import genai
 from ..config import GEMINI_MODEL
 from ..tools.file_tools import search_java_files, read_file
 
@@ -19,6 +20,7 @@ def checkmarx_scan_sim(repo_path: str) -> str:
 analysis_agent = LlmAgent(
     name="analysis_agent",
     model=GEMINI_MODEL,
+    generate_content_config=genai.types.GenerateContentConfig(temperature=0.0),
     instruction="""
     You are a DevSecOps Static Analysis Expert (simulating Checkmarx).
     Your job is to scan the fixed Java codebase for any REMAINING security vulnerabilities.
